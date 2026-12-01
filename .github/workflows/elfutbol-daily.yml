@@ -83,6 +83,8 @@ jobs:
         with:
           path: |
             scraper/.cache/elfutbol/events-done.json
+            scraper/.cache/elfutbol/events-done-v2.json
+            scraper/.cache/elfutbol/no-acta.json
             scraper/.cache/elfutbol/progress.json
             scraper/.cache/elfutbol/last-sync
           key: elfutbol-state-v1-${{ github.run_id }}
@@ -139,5 +141,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DETAILS: ${{ github.event.inputs.match_details || 3000 }}
         run: |
+          if [ "$DETAILS" -lt 5000 ]; then DETAILS=5000; fi
           echo "Quedan ${{ steps.sync.outputs.pending }} actas: se lanza la siguiente carga."
           gh workflow run elfutbol-daily.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f now=true -f chain=true -f match_details="$DETAILS"

@@ -65,7 +65,14 @@ const WINDOW_END_H = 6;
 const CACHE_DIR = join(ROOT, '.cache', 'elfutbol');
 const PAGES_DIR = join(CACHE_DIR, 'pages');
 const PROGRESS_FILE = join(CACHE_DIR, 'progress.json');
-const EVENTS_DONE_FILE = join(CACHE_DIR, 'events-done.json'); // partidos con acta ya leída (persiste entre sesiones)
+// Partidos con acta ya leída (persiste entre sesiones). v2 (02/12/2026): relectura de todas las actas para guardar
+// «inicial. apellido» y el número de ficha; las de la lista antigua (v1) tienen acta seguro y se releen primero.
+const EVENTS_DONE_FILE = join(CACHE_DIR, 'events-done-v2.json');
+const LEGACY_DONE_FILE = join(CACHE_DIR, 'events-done.json');
+// Partidos jugados sin acta publicada: se reintentan con espera creciente (1, 2, 4… días; máx. 6 intentos) en vez de
+// pedirlos en cada carga (el 01/12 eran 2.800 de cada 3.000 peticiones).
+const NO_ACTA_FILE = join(CACHE_DIR, 'no-acta.json');
+const NO_ACTA_MAX_TRIES = 6;
 const OUTPUT_DIR = join(ROOT, 'output', 'elfutbol');
 const LOGS_DIR = join(ROOT, 'logs');
 
@@ -842,25 +849,44 @@ async function scrapeAll(client, log, opts, progress) {
 async function scrapeMatchEvents(client, log, opts) {
   if (!KEY_SECRET) log.warn('Sin ELFUTBOL_KEY_SECRET: los hechos se guardan sin clave de jugador (nunca se podrán vincular).');
   const done = new Set(readJson(EVENTS_DONE_FILE, []));
+  const legacy = new Set(readJson(LEGACY_DONE_FILE, []));
+  const noActa = readJson(NO_ACTA_FILE, {});
+  const nowMs = Date.now();
+  const waiting = id => {
+    const r = noActa[id];
+    if (!r) return false;
+    if (r.n >= NO_ACTA_MAX_TRIES) return true;
+    return nowMs - Date.parse(r.at) < 86_400_000 * 2 ** Math.max(0, r.n - 1);
+  };
   const matchesDir = join(OUTPUT_DIR, 'matches');
   const candidates = [];
+  let backoff = 0;
   for (const file of existsSync(matchesDir) ? readdirSync(matchesDir) : []) {
     const group = readJson(join(matchesDir, file), null);
     for (const m of group?.matches || []) {
       const played = m.home_score != null && m.away_score != null && m.status !== 'no_result';
-      if (played && m.match_ef_id && m.match_path && !done.has(m.match_ef_id)) candidates.push({ ...m, file });
+      if (!played || !m.match_ef_id || !m.match_path || done.has(m.match_ef_id)) continue;
+      if (waiting(m.match_ef_id)) { backoff++; continue; }
+      candidates.push({ ...m, file });
     }
   }
-  candidates.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+  // Primero las actas antiguas (tienen acta: relectura útil), después las más recientes.
+  candidates.sort((a, b) => (legacy.has(b.match_ef_id) - legacy.has(a.match_ef_id)) || String(b.date || '').localeCompare(String(a.date || '')));
   const todo = candidates.slice(0, opts.maxMatchDetails);
   log.info(`\n=== Hechos de partido: ${todo.length} de ${candidates.length} pendientes ===`);
+  log.info(`  Relectura pendiente: ${candidates.filter(m => legacy.has(m.match_ef_id)).length} · sin acta en espera: ${backoff}`);
   const byFile = new Map();
   try {
     for (const m of todo) {
       const html = await client.get(m.match_path);
       if (!html) continue;
       const $ = cheerio.load(html);
-      if (hasNoActa($)) { log.debug(`  sin acta: ${m.match_ef_id}`); continue; }
+      if (hasNoActa($)) {
+        log.debug(`  sin acta: ${m.match_ef_id}`);
+        noActa[m.match_ef_id] = { n: (noActa[m.match_ef_id]?.n || 0) + 1, at: new Date().toISOString() };
+        continue;
+      }
+      delete noActa[m.match_ef_id];
       const detail = parseMatchDetail($);
       const events = parseMatchEvents($).map(({ name, ...e }) => ({
         ...e, player_key: playerKey(KEY_SECRET, e.side === 'home' ? m.home_team_ef_id : m.away_team_ef_id, name),
@@ -880,6 +906,7 @@ async function scrapeMatchEvents(client, log, opts) {
   } finally {
     for (const [file, out] of byFile) writeJson(join(OUTPUT_DIR, 'events', file), out);
     writeJson(EVENTS_DONE_FILE, [...done]);
+    writeJson(NO_ACTA_FILE, noActa);
     log.info(`  Partidos con hechos leídos en esta ejecución: ${[...byFile.values()].reduce((n, o) => n + Object.keys(o.matches).length, 0)}`);
   }
 }
