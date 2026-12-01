@@ -28,7 +28,7 @@
 //   --verbose              log de depuración
 
 import { createHash } from 'node:crypto';
-import { hasNoActa, parseMatchEvents, parseMatchLineups, parsePlayerUrl, playerKey, rscJornadaByMatch, surnameOf } from './elfutbol-parse.mjs';
+import { hasNoActa, parseMatchEvents, parseMatchLineups, parsePlayerUrl, playerKey, rscJornadaByMatch, lineupLabelOf } from './elfutbol-parse.mjs';
 import { idFromUrl, ldJsonBlocks, normalizePath, numOrNull, parsePlayerPage } from '../expo/supabase/functions/_shared/elfutbol-player.mjs';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync, appendFileSync, rmSync } from 'node:fs';
 import { gzipSync, gunzipSync } from 'node:zlib';
@@ -868,7 +868,7 @@ async function scrapeMatchEvents(client, log, opts) {
       const out = byFile.get(m.file) || readJson(join(OUTPUT_DIR, 'events', m.file), null) || { source: 'elfutbol.co', matches: {} };
       // Alineación: dorsal + primer apellido + clave seudónima (la del jugador en ese equipo); el nombre completo no sale de aquí.
       const lineup = parseMatchLineups($).map(({ name, ...e }) => ({
-        ...e, surname: surnameOf(name),
+        ...e, surname: lineupLabelOf(name), // «M. Ginés» (decisión 01/12/2026)
         player_key: e.role === 'coach' ? null : playerKey(KEY_SECRET, e.side === 'home' ? m.home_team_ef_id : m.away_team_ef_id, name),
       }));
       out.matches[m.match_ef_id] = {

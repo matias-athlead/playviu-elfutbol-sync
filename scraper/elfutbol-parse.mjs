@@ -78,6 +78,19 @@ export function surnameOf(name) {
 }
 
 /**
+ * Etiqueta pública de un jugador sin cuenta: inicial del nombre + primer apellido («Ginés Mauri, Marc» → «M. Ginés»).
+ * Decisión del fundador (01/12/2026): en resumen, alineación y ranking, inicial y apellido en vez de «Jugador»; el
+ * nombre de pila completo sigue sin guardarse. Sin nombre tras la coma, solo el apellido.
+ */
+export function lineupLabelOf(name) {
+  const surname = surnameOf(name);
+  if (!surname) return null;
+  const first = String(name).split(',').slice(1).join(',').trim();
+  const initial = first ? first.match(/\p{L}/u)?.[0]?.toUpperCase() : null;
+  return (initial ? `${initial}. ${surname}` : surname).slice(0, 40);
+}
+
+/**
  * Alineaciones de la ficha de partido (formato nov 2026): rejilla de dos columnas (local | visitante); en cada una,
  * lista de titulares, «Suplentes» y «Cuerpo técnico». Cada jugador: dorsal en un span + nombre en un enlace.
  * Devuelve [{ side, role, ordinal, number, name }] — `name` SOLO para el apellido y la clave; nunca se guarda entero.
