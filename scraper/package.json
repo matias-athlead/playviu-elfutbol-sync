@@ -1,0 +1,13 @@
+{
+  "name": "playviu-elfutbol-sync",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "check": "node --check scrape-elfutbol.mjs && node --check import-elfutbol.mjs && node --check elfutbol-parse.mjs"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.99.1",
+    "cheerio": "^1.0.0"
+  }
+}

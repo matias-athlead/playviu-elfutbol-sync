@@ -1,0 +1,143 @@
+name: elfutbol.co diario
+# Cada noche (ventana 2:00–6:00 hora de Madrid): resultados, jornadas, clasificaciones y hechos de partido sin
+# nombre de elfutbol.co + fichas de los jugadores que las han conectado (con su consentimiento). Sin proxy, con
+# robots.txt y 2,5 s entre peticiones. Borra los datos de temporadas que ya han cumplido otra temporada completa.
+# Necesita los secretos SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY y ELFUTBOL_KEY_SECRET; sin ellos no hace nada.
+# Repositorio público (01/12/2026) para que GitHub Actions no gaste minutos de pago. Los secretos no se ven; los
+# registros SÍ son públicos: el scraper no escribe nombres de jugadores ni sus fichas. Copia del scraper del
+# repositorio privado de la app (carpeta scraper/): los cambios se hacen allí y se copian aquí.
+
+on:
+  # GitHub retrasa (o salta) los cron en horas punta: el 28 y el 29/11/2026 el de las 01:30 UTC arrancó a las 08:55,
+  # fuera de la ventana, y no hizo nada. Por eso hay varios intentos dentro de la ventana; el primero que llega
+  # sincroniza y los demás ven la marca del día (paso «¿Ya se hizo hoy?») y salen.
+  schedule:
+    - cron: "5 1 * * *"  # 02:05 invierno / 03:05 verano (Madrid)
+    - cron: "35 1 * * *"
+    - cron: "5 2 * * *"
+    - cron: "35 2 * * *"
+    - cron: "5 3 * * *"  # 04:05 invierno / 05:05 verano
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Leer y simular la importación sin escribir en la base de datos."
+        type: boolean
+        default: false
+      now:
+        description: "Ejecutar ya, fuera de la ventana nocturna (primera carga). Mantiene la pausa entre peticiones."
+        type: boolean
+        default: false
+      match_details:
+        description: "Actas (hechos de partido) a leer en esta ejecución. 2500 cada noche (una jornada entera, ~1.900); hasta 3000 para ponerse al día."
+        type: number
+        default: 2500
+      chain:
+        description: "Ponerse al día solo: al acabar, lanza otra carga igual mientras queden actas pendientes (corre en GitHub, no en tu ordenador)."
+        type: boolean
+        default: false
+
+# actions: write para que una carga encadenada pueda lanzar la siguiente (workflow_dispatch con GITHUB_TOKEN).
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: elfutbol-daily
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Comprobar configuración
+        id: cfg
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          ELFUTBOL_KEY_SECRET: ${{ secrets.ELFUTBOL_KEY_SECRET }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_ROLE_KEY" ] || [ -z "$ELFUTBOL_KEY_SECRET" ]; then
+            echo "::notice::Faltan secretos de elfutbol; no se ejecuta."; echo "ready=false" >> "$GITHUB_OUTPUT"
+          else echo "ready=true" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/checkout@v4
+        if: steps.cfg.outputs.ready == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.cfg.outputs.ready == 'true'
+        with:
+          node-version: "22"
+      - name: Instalar dependencias
+        if: steps.cfg.outputs.ready == 'true'
+        working-directory: scraper
+        run: npm ci --ignore-scripts
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+      # Los tests (con páginas de ejemplo que llevan nombres) viven en el repositorio privado.
+      - name: Comprobar sintaxis
+        if: steps.cfg.outputs.ready == 'true'
+        working-directory: scraper
+        run: npm run check
+      # Solo el estado (actas ya leídas, progreso); nunca las páginas descargadas.
+      - uses: actions/cache@v4
+        if: steps.cfg.outputs.ready == 'true'
+        with:
+          path: |
+            scraper/.cache/elfutbol/events-done.json
+            scraper/.cache/elfutbol/progress.json
+            scraper/.cache/elfutbol/last-sync
+          key: elfutbol-state-v1-${{ github.run_id }}
+          restore-keys: elfutbol-state-v1-
+      - name: ¿Ya se hizo hoy?
+        id: today
+        if: steps.cfg.outputs.ready == 'true'
+        working-directory: scraper
+        run: |
+          today=$(TZ=Europe/Madrid date +%F)
+          echo "date=$today" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$(cat .cache/elfutbol/last-sync 2>/dev/null)" = "$today" ]; then
+            echo "::notice::Ya sincronizado hoy ($today); este intento sale."; echo "skip=true" >> "$GITHUB_OUTPUT"
+          else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Sincronizar
+        id: sync
+        if: steps.cfg.outputs.ready == 'true' && steps.today.outputs.skip != 'true'
+        working-directory: scraper
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          ELFUTBOL_KEY_SECRET: ${{ secrets.ELFUTBOL_KEY_SECRET }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          RUN_NOW: ${{ github.event.inputs.now }}
+          DETAILS: ${{ github.event.inputs.match_details || 2500 }}
+        run: |
+          hours=--respect-hours; if [ "$RUN_NOW" = "true" ]; then hours=--no-respect-hours; fi
+          if [ "$DRY_RUN" = "true" ]; then
+            node scrape-elfutbol.mjs $hours --max-requests 700 && node import-elfutbol.mjs   # todos los grupos, sin actas
+          else
+            node import-elfutbol.mjs --export-links .cache/elfutbol/linked-request.json
+            node scrape-elfutbol.mjs $hours --linked-players .cache/elfutbol/linked-request.json
+            # ~550 peticiones para los 266 grupos + ~1,5 por acta
+            node scrape-elfutbol.mjs $hours --max-requests $((700 + DETAILS * 2)) --max-match-details "$DETAILS" | tee scrape.log
+            # «=== Hechos de partido: 3000 de 12000 pendientes ===» → ¿quedan más de las que se han leído ahora?
+            line=$(grep -o 'Hechos de partido: [0-9]* de [0-9]* pendientes' scrape.log | tail -1 || true)
+            now_n=$(echo "$line" | sed -nE 's/.*partido: ([0-9]+) de.*/\1/p'); all_n=$(echo "$line" | sed -nE 's/.* de ([0-9]+) pendientes/\1/p')
+            read_n=$(grep -o 'Partidos con hechos leídos en esta ejecución: [0-9]*' scrape.log | grep -o '[0-9]*$' | tail -1 || true)
+            echo "pending=$(( ${all_n:-0} - ${now_n:-0} ))" >> "$GITHUB_OUTPUT"; echo "read=${read_n:-0}" >> "$GITHUB_OUTPUT"
+            echo "Actas: leídas ${read_n:-0}; quedan $(( ${all_n:-0} - ${now_n:-0} )) para la siguiente carga."
+            node import-elfutbol.mjs --apply
+            # Marca del día solo si de verdad se leyó (fuera de la ventana el scraper sale sin leer nada)
+            if ls output/elfutbol/matches/*.json >/dev/null 2>&1; then echo "${{ steps.today.outputs.date }}" > .cache/elfutbol/last-sync; fi
+          fi
+      # Carga encadenada: si quedan actas y esta carga avanzó (leyó alguna), lanza la siguiente con los mismos
+      # parámetros. Aquí los minutos son gratis: la carga nocturna también encadena (3000 actas) hasta ponerse al día. Espera su turno por «concurrency», así que nunca hay dos a la vez. Para cortarla: desactiva el
+      # workflow en Actions o cancela la ejecución en cola.
+      - name: Encadenar siguiente carga
+        if: >-
+          (github.event_name == 'schedule' || (github.event.inputs.chain == 'true' && github.event.inputs.dry_run != 'true'))
+          && steps.sync.outcome == 'success' && steps.sync.outputs.pending != '' && steps.sync.outputs.pending != '0'
+          && steps.sync.outputs.read != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DETAILS: ${{ github.event.inputs.match_details || 3000 }}
+        run: |
+          echo "Quedan ${{ steps.sync.outputs.pending }} actas: se lanza la siguiente carga."
+          gh workflow run elfutbol-daily.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f now=true -f chain=true -f match_details="$DETAILS"

@@ -1,0 +1,5 @@
+node_modules/
+scraper/.cache/
+scraper/output/
+scraper/logs/
+scraper/scrape.log
