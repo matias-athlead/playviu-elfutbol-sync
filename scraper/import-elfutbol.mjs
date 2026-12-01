@@ -226,7 +226,7 @@ export function mapEvents(eventsFile, fixtureByEf, now = new Date().toISOString(
 
 /** Alineaciones de los partidos de un grupo → filas de ext_match_lineups (dorsal + apellido + clave; sin nombres). */
 export function mapLineups(eventsFile, fixtureByEf, now = new Date().toISOString()) {
-  const rows = [], fixtures = new Set(), seen = new Set();
+  const rows = [], fixtures = new Set(), seen = new Set(), refs = new Map();
   for (const [efId, match] of Object.entries(eventsFile?.matches || {})) {
     const fixture = fixtureByEf.get(efId);
     if (!fixture || !Array.isArray(match.lineup) || !match.lineup.length) continue;
@@ -241,9 +241,13 @@ export function mapLineups(eventsFile, fixtureByEf, now = new Date().toISOString
       rows.push({ id, fixture_id: fixture, side: p.side, role: p.role, ordinal: p.ordinal,
         shirt_number: Number.isInteger(p.number) && p.number >= 0 && p.number <= 99 ? p.number : null, surname,
         player_key: /^[0-9a-f]{32}$/.test(p.player_key || '') ? p.player_key : null, source: SOURCE, updated_at: now });
+      // Clave seudónima → número de ficha (tabla solo de servidor, para que el jugador se conecte eligiéndose).
+      if (p.role !== 'coach' && /^[0-9a-f]{32}$/.test(p.player_key || '') && /^[0-9]{1,24}$/.test(String(p.ef_player_id || ''))) {
+        refs.set(p.player_key, { player_key: p.player_key, ef_player_id: String(p.ef_player_id), updated_at: now });
+      }
     }
   }
-  return { rows, fixtures: [...fixtures] };
+  return { rows, fixtures: [...fixtures], refs: [...refs.values()] };
 }
 
 export { linkedStatsRow, reviewLink };
@@ -376,6 +380,7 @@ async function main() {
     if (resultsOk && lu.rows.length) await step('alineaciones', async () => {
       for (const part of chunks(lu.fixtures, 200)) must(await db.from('ext_match_lineups').delete().in('fixture_id', part), 'Borrar alineaciones antiguas');
       for (const part of chunks(lu.rows, 500)) must(await db.from('ext_match_lineups').upsert(part, { onConflict: 'id' }), 'Guardar alineaciones');
+      for (const part of chunks(lu.refs, 500)) must(await db.from('ext_player_refs').upsert(part, { onConflict: 'player_key' }), 'Guardar números de ficha');
     });
   }
   log(`Grupos: ${total.groups} · partidos emparejados con FCF: ${total.matched} · nuevos: ${total.inserted} · aplazados repetidos: ${total.duplicates} · clasificaciones: ${total.snapshots} · hechos: ${total.events} · alineaciones: ${total.lineups}`);

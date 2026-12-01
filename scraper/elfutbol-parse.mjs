@@ -4,7 +4,7 @@
 // clave seudónima del jugador = HMAC(secreto, id del equipo | nombre normalizado). Solo si ese jugador conecta
 // su perfil en PlayViu (consentimiento) se calcula la misma clave a partir de su ficha y su nombre aparece.
 import { createHmac } from 'node:crypto';
-import { normName } from '../expo/supabase/functions/_shared/elfutbol-player.mjs';
+import { normName, parsePlayerUrl } from '../expo/supabase/functions/_shared/elfutbol-player.mjs';
 
 export { nameTokens, normName, namesMatch, parsePlayerUrl } from '../expo/supabase/functions/_shared/elfutbol-player.mjs';
 
@@ -113,9 +113,13 @@ export function parseMatchLineups($) {
       $(el).children('li').each((__, li) => {
         const spans = $(li).children('span');
         const num = role === 'coach' ? null : Number($(spans[0]).text().trim());
-        const name = role === 'coach' ? $(spans[spans.length - 1]).text().trim() : $(li).children('a').first().text().trim();
+        const link = role === 'coach' ? null : $(li).children('a').first();
+        const name = role === 'coach' ? $(spans[spans.length - 1]).text().trim() : link.text().trim();
         if (!name) return;
-        out.push({ side, role, ordinal: counters[role]++, number: Number.isInteger(num) && num >= 0 && num <= 99 ? num : null, name });
+        // Número de ficha de elfutbol (solo el número, nunca la parte del enlace con el nombre): permite que el propio
+        // jugador se conecte eligiéndose en la app sin pegar el enlace.
+        const efPlayerId = link ? parsePlayerUrl(link.attr('href'))?.id ?? null : null;
+        out.push({ side, role, ordinal: counters[role]++, number: Number.isInteger(num) && num >= 0 && num <= 99 ? num : null, name, ef_player_id: efPlayerId });
       });
     });
   });
