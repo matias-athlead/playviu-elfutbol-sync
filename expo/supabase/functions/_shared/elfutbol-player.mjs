@@ -13,14 +13,16 @@ export function nameTokens(s) {
 export const normName = s => nameTokens(s).join(" ");
 
 /**
- * ¿El nombre del perfil de PlayViu es el de la ficha? TODAS las palabras de la ficha deben estar en el perfil
- * (nombre y apellidos completos) y la ficha debe tener al menos 2. Un nombre parcial no basta.
+ * ¿El nombre del perfil de PlayViu es el de la ficha? Todas las palabras del perfil (al menos 2) deben estar en la
+ * ficha, y a la ficha solo le puede sobrar UNA: casi todo el mundo pone nombre y primer apellido, y la ficha lleva
+ * los dos («Marc Estrada» = «Marc Estrada García»). Un nombre suelto o con palabras de más no basta (02/12/2026,
+ * antes exigía las mismas palabras exactas). La edad de la categoría y una ficha por cuenta se siguen comprobando.
  */
 export function namesMatch(profileName, efName) {
   const ef = new Set(nameTokens(efName));
   const mine = new Set(nameTokens(profileName));
-  if (ef.size < 2 || ef.size !== mine.size) return false; // mismas palabras exactas: ni más ni menos (revisión 27/11)
-  return [...ef].every(t => mine.has(t));
+  if (ef.size < 2 || mine.size < 2 || mine.size > ef.size || ef.size - mine.size > 1) return false;
+  return [...mine].every(t => ef.has(t));
 }
 
 const CATEGORY_AGES = [[/benjam/i, 8, 9], [/alev/i, 10, 11], [/infantil/i, 12, 13], [/cadet/i, 14, 15], [/juvenil/i, 16, 18], [/amateur|s[eè]nior|aficionad|veteran/i, 18, 99]];
