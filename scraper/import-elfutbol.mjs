@@ -263,12 +263,14 @@ function client() {
 const must = (res, what) => { if (res.error) throw new Error(`${what}: ${res.error.message}`); return res.data; };
 
 async function loadCatalog(db, season) {
+  // Paginación por clave (id > último), no por desplazamiento: con 150.000 filas, OFFSET agota el tiempo de la consulta.
   const rows = [];
-  for (let from = 0; ; from += 1000) {
+  for (let last = ''; ;) {
     const data = must(await db.from('ext_results').select('id,competition,division,group_name,jornada,home_slug,away_slug,home_name,away_name')
-      .eq('season', season).order('id').range(from, from + 999), 'Leer ext_results');
+      .eq('season', season).gt('id', last).order('id').limit(1000), 'Leer ext_results');
     rows.push(...data);
     if (data.length < 1000) break;
+    last = data[data.length - 1].id;
   }
   return rows;
 }
