@@ -393,13 +393,9 @@ async function main() {
     catch (e) { failures.push(`duplicados: ${e.message}`); }
   }
   if (total.unknownTeams.size) log(`Equipos sin pareja en la FCF (se guardan con id ef…): ${total.unknownTeams.size}. Ejemplos: ${[...total.unknownTeams].slice(0, 5).join(' · ')}`);
-  // Ranking de goleadores y titulares (vista materializada): se recalcula con todo lo cargado. Sin la migración, se omite.
-  const refreshRanking = async () => {
-    if (!apply) return;
-    const { error } = await db.rpc('refresh_ext_player_totals');
-    if (error && !['PGRST202', '42883'].includes(error.code || '')) throw new Error(error.message);
-  };
-  for (const [what, fn] of [['conservación', () => purgeOldSeasons(db, season, apply)], ['fichas conectadas', () => importLinked(db, apply)], ['ranking', refreshRanking]]) {
+  // El ranking de goleadores y titulares (ext_player_totals) lo recalcula pg_cron cada mañana (migración
+  // 20261205120000): desde aquí agotaba el tiempo de la API.
+  for (const [what, fn] of [['conservación', () => purgeOldSeasons(db, season, apply)], ['fichas conectadas', () => importLinked(db, apply)]]) {
     try { await fn(); } catch (e) { failures.push(`${what}: ${e.message}`); }
   }
   for (const f of failures.slice(0, 30)) log(`::warning::${f}`);
