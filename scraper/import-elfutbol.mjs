@@ -14,6 +14,7 @@ import { readdirSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createClient } from '@supabase/supabase-js';
+import { optionalNeonWriter, writeNeonGroup, neonRankings, publishRankings, pruneNeon } from './lib/neon-writer.mjs';
 import { divisionSlug, madridToUtc, normTeam } from './elfutbol-parse.mjs';
 import { linkedStatsRow, reviewLink } from '../expo/supabase/functions/_shared/elfutbol-player.mjs';
 
@@ -217,8 +218,9 @@ export function mapEvents(eventsFile, fixtureByEf, now = new Date().toISOString(
       const minute = Number.isInteger(e.minute) && e.minute >= 0 && e.minute <= 150 ? e.minute : null;
       if (seen.has(`${fixture}:${e.ordinal}`)) continue; // mismo id dos veces rompería el lote entero
       seen.add(`${fixture}:${e.ordinal}`);
-      rows.push({ id: `${fixture}:${e.ordinal}`, fixture_id: fixture, ordinal: e.ordinal, minute,
-        side: e.side, kind: e.kind, player_key: /^[0-9a-f]{32}$/.test(e.player_key || '') ? e.player_key : null, source: SOURCE, updated_at: now });
+      // Clave primaria (fixture_id, ordinal): sin id de texto ni columna source (migración 20261215120000).
+      rows.push({ fixture_id: fixture, ordinal: e.ordinal, minute,
+        side: e.side, kind: e.kind, player_key: /^[0-9a-f]{32}$/.test(e.player_key || '') ? e.player_key : null, updated_at: now });
     }
   }
   return { rows, fixtures: [...fixtures] };
@@ -238,9 +240,10 @@ export function mapLineups(eventsFile, fixtureByEf, now = new Date().toISOString
       if (seen.has(id)) continue;
       seen.add(id);
       const surname = typeof p.surname === 'string' && p.surname.trim() ? p.surname.trim().slice(0, 40) : null;
-      rows.push({ id, fixture_id: fixture, side: p.side, role: p.role, ordinal: p.ordinal,
+      // Clave primaria (fixture_id, side, role, ordinal): sin id de texto ni columna source (migración 20261215120000).
+      rows.push({ fixture_id: fixture, side: p.side, role: p.role, ordinal: p.ordinal,
         shirt_number: Number.isInteger(p.number) && p.number >= 0 && p.number <= 99 ? p.number : null, surname,
-        player_key: /^[0-9a-f]{32}$/.test(p.player_key || '') ? p.player_key : null, source: SOURCE, updated_at: now });
+        player_key: /^[0-9a-f]{32}$/.test(p.player_key || '') ? p.player_key : null, updated_at: now });
       // Clave seudónima → número de ficha (tabla solo de servidor, para que el jugador se conecte eligiéndose).
       if (p.role !== 'coach' && /^[0-9a-f]{32}$/.test(p.player_key || '') && /^[0-9]{1,24}$/.test(String(p.ef_player_id || ''))) {
         refs.set(p.player_key, { player_key: p.player_key, ef_player_id: String(p.ef_player_id), updated_at: now });
@@ -248,6 +251,34 @@ export function mapLineups(eventsFile, fixtureByEf, now = new Date().toISOString
     }
   }
   return { rows, fixtures: [...fixtures], refs: [...refs.values()] };
+}
+
+
+// ---------------------------------------------------------------------------------------------------------
+// Import mínimo: no reescribir lo que no ha cambiado (antes, millones de UPDATE por noche sin ningún cambio)
+// ---------------------------------------------------------------------------------------------------------
+const IGNORED_ON_COMPARE = new Set(['updated_at']);
+const sameValue = (a, b) => {
+  if (a == null || b == null) return a == null && b == null;
+  if (typeof a === 'string' && typeof b === 'string' && a !== b && /^\d{4}-\d{2}-\d{2}T/.test(a) && /^\d{4}-\d{2}-\d{2}T/.test(b)) {
+    const zone = v => /(Z|[+-]\d{2}:?\d{2})$/.test(v);
+    if (zone(a) && zone(b)) return Date.parse(a) === Date.parse(b); // mismo instante con otro formato
+  }
+  return String(a) === String(b);
+};
+/** ¿La fila que se va a enviar cambia algo de la guardada? Solo cuentan las columnas que se envían. */
+export function rowChanged(row, existing) {
+  if (!existing) return true;
+  for (const [k, v] of Object.entries(row)) if (!IGNORED_ON_COMPARE.has(k) && !sameValue(v, existing[k])) return true;
+  return false;
+}
+/** Partidos nuevos o con algún dato distinto. */
+export function changedRows(rows, currentById) {
+  return rows.filter(r => rowChanged(r, currentById.get(r.id)));
+}
+/** Números de ficha nuevos o distintos (existing: clave → ef_player_id). */
+export function changedRefs(refs, existing) {
+  return refs.filter(r => existing.get(r.player_key) !== r.ef_player_id);
 }
 
 export { linkedStatsRow, reviewLink };
@@ -262,11 +293,12 @@ function client() {
 }
 const must = (res, what) => { if (res.error) throw new Error(`${what}: ${res.error.message}`); return res.data; };
 
+const CATALOG_COLUMNS = 'id,season,source,competition,division,group_name,jornada,home_slug,away_slug,home_name,away_name,played,home_goals,away_goals,kickoff_local,kickoff_at';
 async function loadCatalog(db, season) {
   // Paginación por clave (id > último), no por desplazamiento: con 150.000 filas, OFFSET agota el tiempo de la consulta.
   const rows = [];
   for (let last = ''; ;) {
-    const data = must(await db.from('ext_results').select('id,competition,division,group_name,jornada,home_slug,away_slug,home_name,away_name')
+    const data = must(await db.from('ext_results').select(CATALOG_COLUMNS)
       .eq('season', season).gt('id', last).order('id').limit(1000), 'Leer ext_results');
     rows.push(...data);
     if (data.length < 1000) break;
@@ -341,50 +373,87 @@ async function purgeOldSeasons(db, season, apply) {
   log(`Conservación: borrados los datos de elfutbol.co anteriores a la temporada ${keepFrom}.`);
 }
 
-async function main() {
-  const args = process.argv.slice(2);
+/** Fail closed: no importar si el interruptor falta o no se puede consultar. */
+export async function importsSuspended(db) {
+  const { data, error } = await db.from('app_flags').select('enabled')
+    .eq('key', 'elfutbol_import_suspended').maybeSingle();
+  if (error) throw new Error('No se pudo comprobar la suspensión de importaciones.');
+  return data?.enabled !== false;
+}
+
+export async function main(args = process.argv.slice(2), db = client()) {
   const apply = args.includes('--apply');
-  const db = client();
+  if (await importsSuspended(db)) {
+    log('Importaciones suspendidas: pendiente de autorización legal. No se escribe ningún dato.');
+    return;
+  }
   const exportAt = args.indexOf('--export-links');
   if (exportAt >= 0) return exportLinks(db, args[exportAt + 1] || join(ROOT, '.cache', 'elfutbol', 'linked-request.json'));
 
   const state = must(await db.from('football_calendar_state').select('season').eq('id', true).maybeSingle(), 'Leer temporada');
   const season = String(state?.season || '');
   if (!season) throw new Error('Sin temporada en football_calendar_state.');
-  const catalog = buildCatalog(await loadCatalog(db, season));
+  const catalogRows = await loadCatalog(db, season);
+  const catalog = buildCatalog(catalogRows);
+  const currentById = new Map(catalogRows.map(r => [r.id, r]));
+  catalogRows.length = 0;
   log(`${apply ? 'IMPORTANDO' : 'SIMULACIÓN (usa --apply para escribir)'} · temporada ${season} · ${catalog.size} partidos oficiales guardados · ${CONSENT_SOURCE_NOTE}`);
 
   const files = existsSync(join(OUT, 'matches')) ? readdirSync(join(OUT, 'matches')).filter(f => f.endsWith('.json')) : [];
-  const total = { groups: 0, matched: 0, inserted: 0, duplicates: 0, snapshots: 0, events: 0, lineups: 0, unknownTeams: new Set() };
+  const total = { groups: 0, matched: 0, inserted: 0, duplicates: 0, snapshots: 0, events: 0, lineups: 0, written: 0, unchanged: 0, refsWritten: 0, refsUnchanged: 0, unknownTeams: new Set() };
   const saved = []; // grupos guardados enteros: los únicos que pueden retirar filas «ef-…» sobrantes
   const now = new Date().toISOString();
   const failures = [];
-  for (const file of files) {
-    const matchesFile = readJson(join(OUT, 'matches', file));
-    if (!matchesFile) continue;
-    const g = mapGroup({ matchesFile, standingsFile: readJson(join(OUT, 'standings', file)), catalog, season, now });
-    const eventsFile = readJson(join(OUT, 'events', file));
-    const ev = mapEvents(eventsFile, g.fixtureByEf, now);
-    const lu = mapLineups(eventsFile, g.fixtureByEf, now);
-    total.groups++; total.matched += g.stats.matched; total.inserted += g.stats.inserted; total.duplicates += g.stats.duplicates; total.events += ev.rows.length; total.lineups += lu.rows.length;
-    g.stats.unknownTeams.forEach(t => total.unknownTeams.add(`${g.division} ${g.group}: ${t}`));
-    if (g.snapshot) total.snapshots++;
-    if (!apply) { saved.push(g); continue; }
-    // Un grupo con datos raros no puede tumbar los demás: se anota y se sigue (cada paso por separado).
-    const step = async (what, fn) => { try { await fn(); } catch (e) { failures.push(`${g.division} ${g.group} · ${what}: ${e.message}`); return false; } return true; };
-    const resultsOk = await step('partidos', () => upsertByShape(db, 'ext_results', g.results, 'id'));
-    if (resultsOk) saved.push(g);
-    if (g.snapshot) await step('clasificación', async () => must(await db.from('official_league_snapshots').upsert(g.snapshot, { onConflict: 'season,division,group_name' }), 'Guardar clasificación'));
-    if (resultsOk && ev.rows.length) await step('hechos', async () => {
-      for (const part of chunks(ev.fixtures, 200)) must(await db.from('ext_match_events').delete().in('fixture_id', part), 'Borrar hechos antiguos');
-      for (const part of chunks(ev.rows, 500)) must(await db.from('ext_match_events').upsert(part, { onConflict: 'id' }), 'Guardar hechos');
-    });
-    if (resultsOk && lu.rows.length) await step('alineaciones', async () => {
-      for (const part of chunks(lu.fixtures, 200)) must(await db.from('ext_match_lineups').delete().in('fixture_id', part), 'Borrar alineaciones antiguas');
-      for (const part of chunks(lu.rows, 500)) must(await db.from('ext_match_lineups').upsert(part, { onConflict: 'id' }), 'Guardar alineaciones');
-      for (const part of chunks(lu.refs, 500)) must(await db.from('ext_player_refs').upsert(part, { onConflict: 'player_key' }), 'Guardar números de ficha');
-    });
-  }
+  const neon = await optionalNeonWriter({ apply });
+  try {
+    for (const file of files) {
+      const matchesFile = readJson(join(OUT, 'matches', file));
+      if (!matchesFile) continue;
+      const g = mapGroup({ matchesFile, standingsFile: readJson(join(OUT, 'standings', file)), catalog, season, now });
+      const eventsFile = readJson(join(OUT, 'events', file));
+      const ev = mapEvents(eventsFile, g.fixtureByEf, now);
+      const lu = mapLineups(eventsFile, g.fixtureByEf, now);
+      total.groups++; total.matched += g.stats.matched; total.inserted += g.stats.inserted; total.duplicates += g.stats.duplicates; total.events += ev.rows.length; total.lineups += lu.rows.length;
+      g.stats.unknownTeams.forEach(t => total.unknownTeams.add(`${g.division} ${g.group}: ${t}`));
+      if (g.snapshot) total.snapshots++;
+      if (!apply) { saved.push(g); continue; }
+      // Un grupo con datos raros no puede tumbar los demás: se anota y se sigue (cada paso por separado).
+      const step = async (what, fn) => { try { await fn(); } catch (e) { failures.push(`${g.division} ${g.group} · ${what}: ${e.message}`); return false; } return true; };
+      const toWrite = changedRows(g.results, currentById);
+      total.written += toWrite.length; total.unchanged += g.results.length - toWrite.length;
+      const resultsOk = await step('partidos', () => upsertByShape(db, 'ext_results', toWrite, 'id'));
+
+      if (g.snapshot) await step('clasificación', async () => must(await db.from('official_league_snapshots').upsert(g.snapshot, { onConflict: 'season,division,group_name' }), 'Guardar clasificación'));
+      const neonOk = resultsOk && (!neon || await step('catálogo Neon', () => writeNeonGroup(neon, {
+        results: g.results.map(r => ({ ...currentById.get(r.id), ...r, division: g.division, group_name: g.group })), events: ev, lineups: lu,
+      })));
+      if (neonOk) saved.push(g);
+      if (resultsOk && !neon && ev.rows.length) await step('hechos', async () => {
+        // Primero se guarda y después se borra lo que ya no está: un corte a mitad nunca deja el partido vacío.
+        for (const part of chunks(ev.rows, 500)) must(await db.from('ext_match_events').upsert(part, { onConflict: 'fixture_id,ordinal' }), 'Guardar hechos');
+        for (const part of chunks(ev.fixtures, 200)) must(await db.from('ext_match_events').delete().in('fixture_id', part).lt('updated_at', now), 'Borrar hechos antiguos');
+      });
+      if (resultsOk && !neon && lu.rows.length) await step('alineaciones', async () => {
+        // Primero se guarda y después se borra lo que ya no está: un corte a mitad nunca deja el partido vacío.
+        for (const part of chunks(lu.rows, 500)) must(await db.from('ext_match_lineups').upsert(part, { onConflict: 'fixture_id,side,role,ordinal' }), 'Guardar alineaciones');
+        for (const part of chunks(lu.fixtures, 200)) must(await db.from('ext_match_lineups').delete().in('fixture_id', part).lt('updated_at', now), 'Borrar alineaciones antiguas');
+        const known = new Map();
+        for (const part of chunks(lu.refs.map(r => r.player_key), 200)) {
+          for (const r of must(await db.from('ext_player_refs').select('player_key,ef_player_id').in('player_key', part), 'Leer números de ficha')) known.set(r.player_key, r.ef_player_id);
+        }
+        const refs = changedRefs(lu.refs, known);
+        total.refsWritten += refs.length; total.refsUnchanged += lu.refs.length - refs.length;
+        for (const part of chunks(refs, 500)) must(await db.from('ext_player_refs').upsert(part, { onConflict: 'player_key' }), 'Guardar números de ficha');
+      });
+    }
+    if (neon) {
+      await pruneNeon(neon, staleOwnRows(catalog, saved), oldestSeasonKept(season));
+      const rows = await neonRankings(neon);
+      const seasons = (await neon.query('select distinct season from sports.ext_results order by season')).map(r => r.season);
+      if (seasons.length) await publishRankings(db, rows, seasons);
+    }
+  } finally { if (neon) await neon.close(); }
+  log(`Escrituras: partidos ${total.written} (sin cambios, no se tocan: ${total.unchanged}) · números de ficha ${total.refsWritten} (sin cambios: ${total.refsUnchanged})`);
   log(`Grupos: ${total.groups} · partidos emparejados con FCF: ${total.matched} · nuevos: ${total.inserted} · aplazados repetidos: ${total.duplicates} · clasificaciones: ${total.snapshots} · hechos: ${total.events} · alineaciones: ${total.lineups}`);
   const stale = staleOwnRows(catalog, saved);
   log(`Filas «ef-…» sobrantes (duplicados de importaciones anteriores): ${stale.length}${apply ? ' → se borran' : ''}`);

@@ -107,6 +107,8 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           ELFUTBOL_KEY_SECRET: ${{ secrets.ELFUTBOL_KEY_SECRET }}
+          # Usuario de Neon con permiso solo sobre el catálogo deportivo.
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
           RUN_NOW: ${{ github.event.inputs.now }}
           DETAILS: ${{ github.event.inputs.match_details || 2500 }}

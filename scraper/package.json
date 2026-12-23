@@ -4,10 +4,11 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "check": "node --check scrape-elfutbol.mjs && node --check import-elfutbol.mjs && node --check elfutbol-parse.mjs"
+    "check": "node --check scrape-elfutbol.mjs && node --check import-elfutbol.mjs && node --check elfutbol-parse.mjs && node --check lib/neon-writer.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.99.1",
-    "cheerio": "^1.0.0"
+    "cheerio": "^1.0.0",
+    "postgres": "3.4.7"
   }
 }
