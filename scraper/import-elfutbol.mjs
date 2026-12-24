@@ -451,9 +451,12 @@ export async function main(args = process.argv.slice(2), db = client()) {
     }
     if (neon) {
       await pruneNeon(neon, staleOwnRows(catalog, saved), oldestSeasonKept(season));
-      const rows = await neonRankings(neon);
-      const seasons = neonOnly ? (await neon.query('select distinct season from sports.ext_results order by season')).map(r => r.season) : [];
-      if (seasons.length) await publishRankings(db, rows, seasons); // si no, el ranking lo recalcula Supabase tras la carga
+      // El ranking se calcula siempre en Neon y Supabase solo recibe el resultado: recalcularlo allí agota su CPU.
+      try {
+        const rows = await neonRankings(neon);
+        const seasons = [...new Set(rows.map(r => r.season))];
+        if (seasons.length) await publishRankings(db, rows, seasons);
+      } catch (e) { failures.push(`ranking: ${e.message}`); }
     }
   } finally { if (neon) await neon.close(); }
   log(`Escrituras: partidos ${total.written} (sin cambios, no se tocan: ${total.unchanged}) · números de ficha ${total.refsWritten} (sin cambios: ${total.refsUnchanged})`);
