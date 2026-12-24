@@ -78,7 +78,8 @@ jobs:
         working-directory: scraper
         run: npm run check
       # Solo el estado (actas ya leídas, progreso); nunca las páginas descargadas.
-      - uses: actions/cache@v6
+      # No cambiar esta lista de rutas: forma parte de la clave y se perdería el registro de actas leídas.
+      - uses: actions/cache/restore@v6
         if: steps.cfg.outputs.ready == 'true'
         with:
           path: |
@@ -89,6 +90,13 @@ jobs:
             scraper/.cache/elfutbol/last-sync
           key: elfutbol-state-v1-${{ github.run_id }}
           restore-keys: elfutbol-state-v1-
+      # Grupos ya leídos de una carga cortada (resultados públicos, sin nombres de jugadores).
+      - uses: actions/cache/restore@v6
+        if: steps.cfg.outputs.ready == 'true'
+        with:
+          path: scraper/output/elfutbol/matches
+          key: elfutbol-matches-v1-${{ github.run_id }}
+          restore-keys: elfutbol-matches-v1-
       - name: ¿Ya se hizo hoy?
         id: today
         if: steps.cfg.outputs.ready == 'true'
@@ -118,19 +126,45 @@ jobs:
             node scrape-elfutbol.mjs $hours --max-requests 700 && node import-elfutbol.mjs   # todos los grupos, sin actas
           else
             node import-elfutbol.mjs --export-links .cache/elfutbol/linked-request.json
-            node scrape-elfutbol.mjs $hours --linked-players .cache/elfutbol/linked-request.json
+            node scrape-elfutbol.mjs $hours --linked-players .cache/elfutbol/linked-request.json || echo "::warning::No se han podido leer las fichas conectadas."
+            unfinished() { node -e 'const fs=require("fs");let p={};try{p=JSON.parse(fs.readFileSync(".cache/elfutbol/progress.json"))}catch{};process.exit(p.finished===false?0:1)'; }
+            if ! unfinished; then rm -rf output/elfutbol/matches; fi
             # ~550 peticiones para los 266 grupos + ~1,5 por acta
-            node scrape-elfutbol.mjs $hours --max-requests $((700 + DETAILS * 2)) --max-match-details "$DETAILS" | tee scrape.log
+            set +e; set -o pipefail
+            node scrape-elfutbol.mjs $hours --resume --max-requests $((700 + DETAILS * 2)) --max-match-details "$DETAILS" | tee scrape.log
+            code=$?; set -e
             # «=== Hechos de partido: 3000 de 12000 pendientes ===» → ¿quedan más de las que se han leído ahora?
             line=$(grep -o 'Hechos de partido: [0-9]* de [0-9]* pendientes' scrape.log | tail -1 || true)
             now_n=$(echo "$line" | sed -nE 's/.*partido: ([0-9]+) de.*/\1/p'); all_n=$(echo "$line" | sed -nE 's/.* de ([0-9]+) pendientes/\1/p')
             read_n=$(grep -o 'Partidos con hechos leídos en esta ejecución: [0-9]*' scrape.log | grep -o '[0-9]*$' | tail -1 || true)
             echo "pending=$(( ${all_n:-0} - ${now_n:-0} ))" >> "$GITHUB_OUTPUT"; echo "read=${read_n:-0}" >> "$GITHUB_OUTPUT"
             echo "Actas: leídas ${read_n:-0}; quedan $(( ${all_n:-0} - ${now_n:-0} )) para la siguiente carga."
+            # Aunque se corte, lo leído se guarda. Si falla la importación, no se guarda el estado y se vuelve a leer.
             node import-elfutbol.mjs --apply
-            # Marca del día solo si de verdad se leyó (fuera de la ventana el scraper sale sin leer nada)
-            if ls output/elfutbol/matches/*.json >/dev/null 2>&1; then echo "${{ steps.today.outputs.date }}" > .cache/elfutbol/last-sync; fi
+            echo "save=true" >> "$GITHUB_OUTPUT"
+            # El día solo se da por hecho si se han leído TODOS los grupos y la lectura no ha fallado.
+            groups=$(node -e 'const fs=require("fs");let p={};try{p=JSON.parse(fs.readFileSync(".cache/elfutbol/progress.json"))}catch{};console.log(p.groups_finished===true&&Date.now()-Date.parse(p.updated_at)<6*3600e3)')
+            if [ "$code" != "0" ]; then
+              echo "::error::Lectura cortada (código $code): lo leído está guardado y el siguiente intento sigue desde ahí."; exit "$code"
+            fi
+            if [ "$groups" = "true" ]; then echo "${{ steps.today.outputs.date }}" > .cache/elfutbol/last-sync
+            else echo "::warning::Carga incompleta: el día no se marca como hecho."; fi
           fi
+      - uses: actions/cache/save@v6
+        if: always() && steps.sync.outputs.save == 'true'
+        with:
+          path: |
+            scraper/.cache/elfutbol/events-done.json
+            scraper/.cache/elfutbol/events-done-v2.json
+            scraper/.cache/elfutbol/no-acta.json
+            scraper/.cache/elfutbol/progress.json
+            scraper/.cache/elfutbol/last-sync
+          key: elfutbol-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/cache/save@v6
+        if: always() && steps.sync.outputs.save == 'true'
+        with:
+          path: scraper/output/elfutbol/matches
+          key: elfutbol-matches-v1-${{ github.run_id }}-${{ github.run_attempt }}
       # Carga encadenada: si quedan actas y esta carga avanzó (leyó alguna), lanza la siguiente con los mismos
       # parámetros. Aquí los minutos son gratis: la carga nocturna también encadena (3000 actas) hasta ponerse al día. Espera su turno por «concurrency», así que nunca hay dos a la vez. Para cortarla: desactiva el
       # workflow en Actions o cancela la ejecución en cola.

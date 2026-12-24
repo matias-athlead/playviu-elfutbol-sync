@@ -405,6 +405,9 @@ export async function main(args = process.argv.slice(2), db = client()) {
   const now = new Date().toISOString();
   const failures = [];
   const neon = await optionalNeonWriter({ apply });
+  // Mientras la app lea de Supabase (neon_stats apagado) se escribe en los dos sitios.
+  // Solo con NEON_ONLY=true deja Supabase de recibir hechos, alineaciones y ranking.
+  const neonOnly = Boolean(neon) && process.env.NEON_ONLY === 'true';
   try {
     for (const file of files) {
       const matchesFile = readJson(join(OUT, 'matches', file));
@@ -428,12 +431,12 @@ export async function main(args = process.argv.slice(2), db = client()) {
         results: g.results.map(r => ({ ...currentById.get(r.id), ...r, division: g.division, group_name: g.group })), events: ev, lineups: lu,
       })));
       if (neonOk) saved.push(g);
-      if (resultsOk && !neon && ev.rows.length) await step('hechos', async () => {
+      if (resultsOk && !neonOnly && ev.rows.length) await step('hechos', async () => {
         // Primero se guarda y después se borra lo que ya no está: un corte a mitad nunca deja el partido vacío.
         for (const part of chunks(ev.rows, 500)) must(await db.from('ext_match_events').upsert(part, { onConflict: 'fixture_id,ordinal' }), 'Guardar hechos');
         for (const part of chunks(ev.fixtures, 200)) must(await db.from('ext_match_events').delete().in('fixture_id', part).lt('updated_at', now), 'Borrar hechos antiguos');
       });
-      if (resultsOk && !neon && lu.rows.length) await step('alineaciones', async () => {
+      if (resultsOk && !neonOnly && lu.rows.length) await step('alineaciones', async () => {
         // Primero se guarda y después se borra lo que ya no está: un corte a mitad nunca deja el partido vacío.
         for (const part of chunks(lu.rows, 500)) must(await db.from('ext_match_lineups').upsert(part, { onConflict: 'fixture_id,side,role,ordinal' }), 'Guardar alineaciones');
         for (const part of chunks(lu.fixtures, 200)) must(await db.from('ext_match_lineups').delete().in('fixture_id', part).lt('updated_at', now), 'Borrar alineaciones antiguas');
@@ -449,8 +452,8 @@ export async function main(args = process.argv.slice(2), db = client()) {
     if (neon) {
       await pruneNeon(neon, staleOwnRows(catalog, saved), oldestSeasonKept(season));
       const rows = await neonRankings(neon);
-      const seasons = (await neon.query('select distinct season from sports.ext_results order by season')).map(r => r.season);
-      if (seasons.length) await publishRankings(db, rows, seasons);
+      const seasons = neonOnly ? (await neon.query('select distinct season from sports.ext_results order by season')).map(r => r.season) : [];
+      if (seasons.length) await publishRankings(db, rows, seasons); // si no, el ranking lo recalcula Supabase tras la carga
     }
   } finally { if (neon) await neon.close(); }
   log(`Escrituras: partidos ${total.written} (sin cambios, no se tocan: ${total.unchanged}) · números de ficha ${total.refsWritten} (sin cambios: ${total.refsUnchanged})`);

@@ -27,7 +27,7 @@ async function upsert(query,table,rows,keys) {
   const cols = fields[table];
   const projected = rows.map(row => Object.fromEntries(cols.map(c => [c,row[c] ?? null])));
   for (let offset=0;offset<projected.length;offset+=500) {
-    await query(`insert into sports.${table}(${cols.join(',')}) select ${cols.join(',')} from jsonb_populate_recordset(null::sports.${table},$1::jsonb)
+    await query(`insert into sports.${table}(${cols.join(',')}) select ${cols.join(',')} from jsonb_populate_recordset(null::sports.${table},$1::text::jsonb)
       on conflict(${keys.join(',')}) do update set ${cols.filter(c=>!keys.includes(c)).map(c=>`${c}=excluded.${c}`).join(',')}`,[JSON.stringify(projected.slice(offset,offset+500))]);
   }
 }
@@ -42,9 +42,9 @@ export async function writeNeonGroup(writer,{ results,events,lineups }) {
     await upsert(query,'ext_player_refs',lineups.refs,['player_key']);
     // Limpiar solo partidos cuyo detalle se ha leído; jamás un grupo parcial o ausente.
     await query(`delete from sports.ext_match_events e where fixture_id=any($1::text[]) and not exists(
-      select 1 from jsonb_populate_recordset(null::sports.ext_match_events,$2::jsonb) n where n.fixture_id=e.fixture_id and n.ordinal=e.ordinal)`,[events.fixtures,JSON.stringify(events.rows)]);
+      select 1 from jsonb_populate_recordset(null::sports.ext_match_events,$2::text::jsonb) n where n.fixture_id=e.fixture_id and n.ordinal=e.ordinal)`,[events.fixtures,JSON.stringify(events.rows)]);
     await query(`delete from sports.ext_match_lineups l where fixture_id=any($1::text[]) and not exists(
-      select 1 from jsonb_populate_recordset(null::sports.ext_match_lineups,$2::jsonb) n where n.fixture_id=l.fixture_id and n.side=l.side and n.role=l.role and n.ordinal=l.ordinal)`,[lineups.fixtures,JSON.stringify(lineups.rows)]);
+      select 1 from jsonb_populate_recordset(null::sports.ext_match_lineups,$2::text::jsonb) n where n.fixture_id=l.fixture_id and n.side=l.side and n.role=l.role and n.ordinal=l.ordinal)`,[lineups.fixtures,JSON.stringify(lineups.rows)]);
   });
 }
 

@@ -190,7 +190,10 @@ function createLogger(verbose) {
 class StopError extends Error {
   constructor(kind, message) { super(message); this.kind = kind; }
 }
-// kind: 'blocked' (exit 2) · 'limit' / 'hours' (exit 0, retomar con --resume)
+// kind: 'blocked' (exit 2) · 'down' = la web no responde (exit 3) · 'limit' / 'hours' (exit 0)
+// Todos dejan el progreso guardado y se retoman con --resume.
+const DOWN_WAITS_MS = (process.env.ELFUTBOL_DOWN_WAITS_S || '60,300').split(',').map(s => Number(s) * 1000);
+const RESUME_MAX_AGE_MS = 30 * 3600 * 1000;
 
 // ---------------------------------------------------------------------------
 // HTTP: cache 24h + rate limit adaptativo + jitter + límite + horario
@@ -308,7 +311,14 @@ function createClient({ log, maxRequests, respectHours, useCache }) {
       }
     }
 
-    let lastReason = '';
+    let lastReason = '', down = 0;
+    // Web caída (5xx o sin red): dos esperas largas y se deja para otro intento; no se insiste.
+    const waitDown = async () => {
+      if (down >= DOWN_WAITS_MS.length) throw new StopError('down', `elfutbol.co no responde (${lastReason}) en ${url}. Se para y se retomará en el siguiente intento.`);
+      const ms = DOWN_WAITS_MS[down++];
+      log.warn(`  ${lastReason} en ${url}: espero ${Math.round(ms / 1000)} s (${down}/${DOWN_WAITS_MS.length})`);
+      await sleep(ms);
+    };
     for (let attempt = 1; attempt <= MAX_ATTEMPTS_PER_URL; attempt++) {
       let res;
       try {
@@ -316,8 +326,8 @@ function createClient({ log, maxRequests, respectHours, useCache }) {
       } catch (e) {
         if (e instanceof StopError) throw e;
         lastReason = `error de red: ${e.message}`;
-        log.warn(`  ${lastReason} (${url}, intento ${attempt}/${MAX_ATTEMPTS_PER_URL})`);
-        await sleep(3000);
+        await waitDown();
+        attempt--;
         continue;
       }
 
@@ -352,6 +362,7 @@ function createClient({ log, maxRequests, respectHours, useCache }) {
         continue;
       }
       lastReason = `HTTP ${res.status}`;
+      if (res.status >= 500) { await waitDown(); attempt--; continue; }
       log.warn(`  ${lastReason} en ${url} (intento ${attempt}/${MAX_ATTEMPTS_PER_URL})`);
       await sleep(3000);
     }
@@ -739,12 +750,21 @@ const readJson = (file, fallback) => {
 };
 const fileSafe = s => s.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
 
+const groupKey = path => { // «/es/competitions/<slug>/<grupo>» → nombre de archivo
+  const [slug, ...rest] = path.slice('/es/competitions/'.length).split('/');
+  return `${fileSafe(slug)}-${fileSafe(rest.join('_'))}`;
+};
+
 function loadProgress(resume, log) {
   const fresh = { started_at: new Date().toISOString(), updated_at: null, finished: false, completed_groups: [] };
   if (!resume) return fresh;
   const prev = readJson(PROGRESS_FILE, null);
   if (!prev) { log.info('Sin progreso previo: empieza una sesión nueva.'); return fresh; }
   if (prev.finished) { log.info('La sesión anterior terminó completa: empieza una sesión nueva.'); return fresh; }
+  if (!(Date.now() - Date.parse(prev.started_at) < RESUME_MAX_AGE_MS)) { log.info('El progreso guardado es antiguo: empieza una sesión nueva.'); return fresh; }
+  // Un grupo solo cuenta como hecho si su archivo sigue aquí: de él salen las actas pendientes.
+  prev.completed_groups = (prev.completed_groups || []).filter(p => existsSync(join(OUTPUT_DIR, 'matches', `${groupKey(p)}.json`)));
+  if (!prev.completed_groups.length) { log.info('Progreso sin archivos: empieza una sesión nueva.'); return fresh; }
   log.info(`Retomando sesión del ${prev.started_at}: ${prev.completed_groups.length} grupos ya hechos.`);
   return { ...fresh, ...prev };
 }
@@ -822,7 +842,7 @@ async function scrapeAll(client, log, opts, progress) {
         log.info(`\n  --- ${group.name} ---`);
         const result = await scrapeGroup(client, log, group.path);
 
-        const key = `${fileSafe(slug)}-${fileSafe(group.path.slice(`/es/competitions/${slug}/`.length).replace(/\//g, '_'))}`;
+        const key = groupKey(group.path);
         const meta = { competition: slug, group: group.name, group_ef_id: group.ef_id, path: group.path, scraped_at: new Date().toISOString(), source: 'elfutbol.co' };
         writeJson(join(OUTPUT_DIR, 'standings', `${key}.json`), { ...meta, standings: result.standings });
         writeJson(join(OUTPUT_DIR, 'matches', `${key}.json`), {
@@ -840,6 +860,8 @@ async function scrapeAll(client, log, opts, progress) {
     writeJson(teamsFile, { updated_at: new Date().toISOString(), source: 'elfutbol.co', total: Object.keys(teams).length, teams });
     log.info(`\nGrupos scrapeados en esta ejecución: ${scraped} (saltados por progreso: ${skipped}). Equipos: ${Object.keys(teams).length}`);
   }
+  progress.groups_finished = true; // de aquí en adelante solo quedan actas
+  saveProgress(progress);
   if (opts.maxMatchDetails > 0) await scrapeMatchEvents(client, log, opts);
 }
 
@@ -965,7 +987,8 @@ async function main() {
   }
 
   const client = createClient({ log, maxRequests: opts.maxRequests, respectHours: opts.respectHours && !opts.dryRun, useCache: opts.cache });
-  const progress = opts.dryRun ? null : loadProgress(opts.resume, log);
+  // La lectura de fichas conectadas no toca el progreso de los grupos.
+  const progress = opts.dryRun || opts.linkedPlayers ? null : loadProgress(opts.resume, log);
   const onSigint = () => {
     if (progress) saveProgress(progress);
     log.warn('Interrumpido. Progreso guardado; retoma con --resume.');
@@ -984,16 +1007,15 @@ async function main() {
       } else {
         await scrapeAll(client, log, opts, progress);
       }
-      progress.finished = true;
-      saveProgress(progress);
+      if (progress) { progress.finished = true; saveProgress(progress); }
       log.info('Sesión completa.');
     }
   } catch (e) {
     if (!(e instanceof StopError)) throw e;
     if (progress) saveProgress(progress);
-    if (e.kind === 'blocked') {
+    if (e.kind === 'blocked' || e.kind === 'down') {
       log.error(e.message);
-      code = 2;
+      code = e.kind === 'down' ? 3 : 2;
     } else {
       log.info(`${e.message} Progreso guardado en ${PROGRESS_FILE}. Retoma con: node scrape-elfutbol.mjs --resume`);
     }
