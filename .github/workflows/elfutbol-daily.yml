@@ -8,15 +8,8 @@ name: elfutbol.co diario
 # repositorio privado de la app (carpeta scraper/): los cambios se hacen allí y se copian aquí.
 
 on:
-  # GitHub retrasa (o salta) los cron en horas punta: el 28 y el 29/11/2026 el de las 01:30 UTC arrancó a las 08:55,
-  # fuera de la ventana, y no hizo nada. Por eso hay varios intentos dentro de la ventana; el primero que llega
-  # sincroniza y los demás ven la marca del día (paso «¿Ya se hizo hoy?») y salen.
-  schedule:
-    - cron: "5 1 * * *"  # 02:05 invierno / 03:05 verano (Madrid)
-    - cron: "35 1 * * *"
-    - cron: "5 2 * * *"
-    - cron: "35 2 * * *"
-    - cron: "5 3 * * *"  # 04:05 invierno / 05:05 verano
+  # Sin «schedule»: GitHub retrasa o salta los cron y llegaban fuera de la ventana. Lanza la base de datos de la app
+  # (pg_cron): 02:05 y, solo si el día no está hecho y no hay otra carga en marcha, reintentos a las 02:50, 03:50 y 04:50.
   workflow_dispatch:
     inputs:
       dry_run:
@@ -33,6 +26,10 @@ on:
         default: 2500
       chain:
         description: "Ponerse al día solo: al acabar, lanza otra carga igual mientras queden actas pendientes (corre en GitHub, no en tu ordenador)."
+        type: boolean
+        default: false
+      retry:
+        description: "Reintento automático: sale sin hacer nada si el día ya está hecho."
         type: boolean
         default: false
 
@@ -104,9 +101,19 @@ jobs:
         run: |
           today=$(TZ=Europe/Madrid date +%F)
           echo "date=$today" >> "$GITHUB_OUTPUT"
-          if [ "${{ github.event_name }}" = "schedule" ] && [ "$(cat .cache/elfutbol/last-sync 2>/dev/null)" = "$today" ]; then
+          if [ "${{ github.event.inputs.retry }}" = "true" ] && [ "$(cat .cache/elfutbol/last-sync 2>/dev/null)" = "$today" ]; then
             echo "::notice::Ya sincronizado hoy ($today); este intento sale."; echo "skip=true" >> "$GITHUB_OUTPUT"
           else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
+      # Apunta en la base de la app que hay una carga en marcha (así no se lanza otra). Si falla, la carga sigue igual.
+      - name: Avisar del inicio
+        if: steps.cfg.outputs.ready == 'true' && steps.today.outputs.skip != 'true' && github.event.inputs.dry_run != 'true'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          curl -sf -o /dev/null --max-time 20 --retry 2 -X POST "$SUPABASE_URL/rest/v1/rpc/elfutbol_sync_mark" \
+            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" -H 'Content-Type: application/json' \
+            -d '{"p_event":"start","p_run":"${{ github.run_id }}"}' || echo "::warning::No se pudo apuntar el inicio."
       - name: Sincronizar
         id: sync
         if: steps.cfg.outputs.ready == 'true' && steps.today.outputs.skip != 'true'
@@ -117,6 +124,8 @@ jobs:
           ELFUTBOL_KEY_SECRET: ${{ secrets.ELFUTBOL_KEY_SECRET }}
           # Usuario de Neon con permiso solo sobre el catálogo deportivo.
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          # Con la variable NEON_ONLY=true deja de escribir alineaciones y hechos en Supabase. Sin crear todavía.
+          NEON_ONLY: ${{ vars.NEON_ONLY }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
           RUN_NOW: ${{ github.event.inputs.now }}
           DETAILS: ${{ github.event.inputs.match_details || 2500 }}
@@ -144,6 +153,12 @@ jobs:
             echo "save=true" >> "$GITHUB_OUTPUT"
             # El día solo se da por hecho si se han leído TODOS los grupos y la lectura no ha fallado.
             groups=$(node -e 'const fs=require("fs");let p={};try{p=JSON.parse(fs.readFileSync(".cache/elfutbol/progress.json"))}catch{};console.log(p.groups_finished===true&&Date.now()-Date.parse(p.updated_at)<6*3600e3)')
+            # Para el aviso final: done = día completo · down = la web no responde · cut = a medias · idle = fuera de hora
+            result=cut
+            if [ "$code" = "3" ]; then result=down
+            elif [ "$code" = "0" ] && [ "$groups" = "true" ]; then result=done
+            elif grep -q 'Fuera del horario' scrape.log; then result=idle; fi
+            echo "result=$result" >> "$GITHUB_OUTPUT"
             if [ "$code" != "0" ]; then
               echo "::error::Lectura cortada (código $code): lo leído está guardado y el siguiente intento sigue desde ahí."; exit "$code"
             fi
@@ -165,12 +180,21 @@ jobs:
         with:
           path: scraper/output/elfutbol/matches
           key: elfutbol-matches-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Avisar del final
+        if: always() && steps.cfg.outputs.ready == 'true' && steps.today.outputs.skip != 'true' && github.event.inputs.dry_run != 'true'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          curl -sf -o /dev/null --max-time 20 --retry 2 -X POST "$SUPABASE_URL/rest/v1/rpc/elfutbol_sync_mark" \
+            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" -H 'Content-Type: application/json' \
+            -d '{"p_event":"${{ steps.sync.outputs.result || 'cut' }}","p_run":"${{ github.run_id }}","p_day":"${{ steps.today.outputs.date }}"}' || echo "::warning::No se pudo apuntar el final."
       # Carga encadenada: si quedan actas y esta carga avanzó (leyó alguna), lanza la siguiente con los mismos
       # parámetros. Aquí los minutos son gratis: la carga nocturna también encadena (3000 actas) hasta ponerse al día. Espera su turno por «concurrency», así que nunca hay dos a la vez. Para cortarla: desactiva el
       # workflow en Actions o cancela la ejecución en cola.
       - name: Encadenar siguiente carga
         if: >-
-          (github.event_name == 'schedule' || (github.event.inputs.chain == 'true' && github.event.inputs.dry_run != 'true'))
+          github.event.inputs.chain == 'true' && github.event.inputs.dry_run != 'true'
           && steps.sync.outcome == 'success' && steps.sync.outputs.pending != '' && steps.sync.outputs.pending != '0'
           && steps.sync.outputs.read != '0'
         env:

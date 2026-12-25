@@ -407,6 +407,8 @@ export async function main(args = process.argv.slice(2), db = client()) {
   const neon = await optionalNeonWriter({ apply });
   // Mientras la app lea de Supabase (neon_stats apagado) se escribe en los dos sitios.
   // Solo con NEON_ONLY=true deja Supabase de recibir hechos, alineaciones y ranking.
+  // Sin Neon y con NEON_ONLY no hay dónde guardar: se para antes de escribir nada, en vez de perder la noche a medias.
+  if (apply && !neon && process.env.NEON_ONLY === 'true') throw new Error('NEON_ONLY=true sin NEON_DATABASE_URL: no se importa nada.');
   const neonOnly = Boolean(neon) && process.env.NEON_ONLY === 'true';
   try {
     for (const file of files) {
@@ -457,6 +459,12 @@ export async function main(args = process.argv.slice(2), db = client()) {
         const seasons = [...new Set(rows.map(r => r.season))];
         if (seasons.length) await publishRankings(db, rows, seasons);
       } catch (e) { failures.push(`ranking: ${e.message}`); }
+      // Tamaño de Neon para el aviso del 70 % del espacio gratis. Si falla, no afecta a la carga.
+      try {
+        const [size] = await neon.query('select pg_database_size(current_database())::text as bytes');
+        const { error } = await db.rpc('neon_size_report', { p_bytes: Number(size.bytes) });
+        if (error) throw error;
+      } catch { log('No se pudo apuntar el tamaño de Neon.'); }
     }
   } finally { if (neon) await neon.close(); }
   log(`Escrituras: partidos ${total.written} (sin cambios, no se tocan: ${total.unchanged}) · números de ficha ${total.refsWritten} (sin cambios: ${total.refsUnchanged})`);
