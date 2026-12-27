@@ -361,12 +361,16 @@ export function oldestSeasonKept(season) {
   return /^\d+$/.test(season) ? String(Number(season) - 1).padStart(season.length, '0') : null;
 }
 
-async function purgeOldSeasons(db, season, apply) {
+export async function purgeOldSeasons(db, season, apply) {
   const keepFrom = oldestSeasonKept(season);
   if (!keepFrom) return;
-  const { count: old } = await db.from('ext_results').select('id', { count: 'exact', head: true }).eq('source', SOURCE).lt('season', keepFrom);
-  const { count: all } = await db.from('ext_results').select('id', { count: 'exact', head: true }).eq('source', SOURCE);
-  if (old && all && old / all > 0.7) { log(`Conservación: NO se borra (${old} de ${all} filas): revisa la temporada en football_calendar_state.`); return; }
+  // Casi siempre no hay nada antiguo: se mira una sola fila en vez de contar la tabla entera (agotaba los 8 s de la API, 27/12/2026).
+  const some = must(await db.from('ext_results').select('id').eq('source', SOURCE).lt('season', keepFrom).limit(1), 'Buscar temporadas antiguas');
+  if (!some?.length) return;
+  const count = async query => { const { count: n, error } = await query; if (error || n == null) throw new Error('No se pudo contar antes de borrar: no se borra nada.'); return n; };
+  const old = await count(db.from('ext_results').select('id', { count: 'exact', head: true }).eq('source', SOURCE).lt('season', keepFrom));
+  const all = await count(db.from('ext_results').select('id', { count: 'exact', head: true }).eq('source', SOURCE));
+  if (old / all > 0.7) { log(`Conservación: NO se borra (${old} de ${all} filas): revisa la temporada en football_calendar_state.`); return; }
   if (!apply) { log(`Conservación: se borrarían los datos de elfutbol.co anteriores a la temporada ${keepFrom}.`); return; }
   must(await db.from('ext_results').delete().eq('source', SOURCE).lt('season', keepFrom), 'Borrar temporadas antiguas');
   must(await db.from('official_league_snapshots').delete().like('source_url', `${BASE_URL}/%`).lt('season', keepFrom), 'Borrar clasificaciones antiguas');
@@ -390,6 +394,12 @@ export async function main(args = process.argv.slice(2), db = client()) {
   const exportAt = args.indexOf('--export-links');
   if (exportAt >= 0) return exportLinks(db, args[exportAt + 1] || join(ROOT, '.cache', 'elfutbol', 'linked-request.json'));
 
+  const files = existsSync(join(OUT, 'matches')) ? readdirSync(join(OUT, 'matches')).filter(f => f.endsWith('.json')) : [];
+  // Sin Neon y con NEON_ONLY no hay dónde guardar: se para antes de escribir nada, en vez de perder la noche a medias.
+  if (apply && !process.env.NEON_DATABASE_URL && process.env.NEON_ONLY === 'true') throw new Error('NEON_ONLY=true sin NEON_DATABASE_URL: no se importa nada.');
+  // Sin nada leído (la web no responde) no hay nada que guardar: ni leer el calendario ni recalcular y reescribir el ranking.
+  if (!files.length) { log('No se ha leído ningún grupo: no se toca el catálogo.'); return importLinked(db, apply); }
+
   const state = must(await db.from('football_calendar_state').select('season').eq('id', true).maybeSingle(), 'Leer temporada');
   const season = String(state?.season || '');
   if (!season) throw new Error('Sin temporada en football_calendar_state.');
@@ -399,7 +409,6 @@ export async function main(args = process.argv.slice(2), db = client()) {
   catalogRows.length = 0;
   log(`${apply ? 'IMPORTANDO' : 'SIMULACIÓN (usa --apply para escribir)'} · temporada ${season} · ${catalog.size} partidos oficiales guardados · ${CONSENT_SOURCE_NOTE}`);
 
-  const files = existsSync(join(OUT, 'matches')) ? readdirSync(join(OUT, 'matches')).filter(f => f.endsWith('.json')) : [];
   const total = { groups: 0, matched: 0, inserted: 0, duplicates: 0, snapshots: 0, events: 0, lineups: 0, written: 0, unchanged: 0, refsWritten: 0, refsUnchanged: 0, unknownTeams: new Set() };
   const saved = []; // grupos guardados enteros: los únicos que pueden retirar filas «ef-…» sobrantes
   const now = new Date().toISOString();
@@ -407,8 +416,6 @@ export async function main(args = process.argv.slice(2), db = client()) {
   const neon = await optionalNeonWriter({ apply });
   // Mientras la app lea de Supabase (neon_stats apagado) se escribe en los dos sitios.
   // Solo con NEON_ONLY=true deja Supabase de recibir hechos, alineaciones y ranking.
-  // Sin Neon y con NEON_ONLY no hay dónde guardar: se para antes de escribir nada, en vez de perder la noche a medias.
-  if (apply && !neon && process.env.NEON_ONLY === 'true') throw new Error('NEON_ONLY=true sin NEON_DATABASE_URL: no se importa nada.');
   const neonOnly = Boolean(neon) && process.env.NEON_ONLY === 'true';
   try {
     for (const file of files) {
