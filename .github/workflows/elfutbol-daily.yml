@@ -156,6 +156,7 @@ jobs:
             # Para el aviso final: done = día completo · down = la web no responde · cut = a medias · idle = fuera de hora
             result=cut
             if [ "$code" = "3" ]; then result=down
+            elif [ "$code" = "4" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"
             elif [ "$code" = "0" ] && [ "$groups" = "true" ]; then result=done
             elif grep -q 'Fuera del horario' scrape.log; then result=idle; fi
             echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -189,6 +190,16 @@ jobs:
           curl -sf -o /dev/null --max-time 20 --retry 2 -X POST "$SUPABASE_URL/rest/v1/rpc/elfutbol_sync_mark" \
             -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" -H 'Content-Type: application/json' \
             -d '{"p_event":"${{ steps.sync.outputs.result || 'cut' }}","p_run":"${{ github.run_id }}","p_day":"${{ steps.today.outputs.date }}"}' || echo "::warning::No se pudo apuntar el final."
+      # La web responde pero ya no se reconoce (código 4): aviso al administrador, uno al día como mucho.
+      - name: Avisar de que su web ha cambiado
+        if: always() && steps.sync.outputs.changed == 'true'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          curl -sf -o /dev/null --max-time 20 --retry 2 -X POST "$SUPABASE_URL/rest/v1/rpc/ops_alert" \
+            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" -H 'Content-Type: application/json' \
+            -d '{"p_key":"elfutbol-web-cambiada-${{ steps.today.outputs.date }}","p_text":"La web de resultados responde, pero ha cambiado y ya no se puede leer bien. No se ha borrado nada; hay que revisar el lector."}' || echo "::warning::No se pudo avisar."
       # Carga encadenada: si quedan actas y esta carga avanzó (leyó alguna), lanza la siguiente con los mismos
       # parámetros. Aquí los minutos son gratis: la carga nocturna también encadena (3000 actas) hasta ponerse al día. Espera su turno por «concurrency», así que nunca hay dos a la vez. Para cortarla: desactiva el
       # workflow en Actions o cancela la ejecución en cola.

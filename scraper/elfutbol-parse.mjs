@@ -185,3 +185,13 @@ export function rscJornadaByMatch(rsc) {
   }
   return map;
 }
+
+/**
+ * ¿Ha cambiado la web? Responde bien, pero ya no se reconoce: casi ningún grupo en el índice (suele haber ~266) o más de
+ * la mitad de los grupos leídos sin equipos ni partidos. Devuelve el motivo o null.
+ */
+export function siteChanged({ listed, read, empty, expected = 100 }) {
+  if (expected && listed < expected) return `el índice solo enseña ${listed} grupos`;
+  if (read >= 20 && empty / read > 0.5) return `${empty} de ${read} grupos salen vacíos`;
+  return null;
+}

@@ -28,7 +28,7 @@
 //   --verbose              log de depuración
 
 import { createHash } from 'node:crypto';
-import { hasNoActa, parseMatchEvents, parseMatchLineups, parsePlayerUrl, playerKey, rscJornadaByMatch, lineupLabelOf } from './elfutbol-parse.mjs';
+import { siteChanged, hasNoActa, parseMatchEvents, parseMatchLineups, parsePlayerUrl, playerKey, rscJornadaByMatch, lineupLabelOf } from './elfutbol-parse.mjs';
 import { idFromUrl, ldJsonBlocks, normalizePath, numOrNull, parsePlayerPage } from '../expo/supabase/functions/_shared/elfutbol-player.mjs';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync, appendFileSync, rmSync } from 'node:fs';
 import { gzipSync, gunzipSync } from 'node:zlib';
@@ -190,7 +190,7 @@ function createLogger(verbose) {
 class StopError extends Error {
   constructor(kind, message) { super(message); this.kind = kind; }
 }
-// kind: 'blocked' (exit 2) · 'down' = la web no responde (exit 3) · 'limit' / 'hours' (exit 0)
+// kind: 'blocked' (exit 2) · 'down' = la web no responde (exit 3) · 'changed' = responde pero ya no se reconoce (exit 4) · 'limit' / 'hours' (exit 0)
 // Todos dejan el progreso guardado y se retoman con --resume.
 const DOWN_WAITS_MS = (process.env.ELFUTBOL_DOWN_WAITS_S || '60,300').split(',').map(s => Number(s) * 1000);
 const RESUME_MAX_AGE_MS = 30 * 3600 * 1000;
@@ -829,7 +829,16 @@ async function scrapeAll(client, log, opts, progress) {
   const teamsFile = join(OUTPUT_DIR, 'teams.json');
   const teams = opts.resume ? readJson(teamsFile, {}).teams || {} : {};
   const done = new Set(progress.completed_groups);
-  let scraped = 0, skipped = 0;
+  let scraped = 0, skipped = 0, empty = 0;
+  // Una prueba corta (--category, --max-groups) no enseña todos los grupos: ahí no se compara el índice.
+  const listed = competitions.reduce((n, c) => n + c.groups.length, 0);
+  const checkSite = () => {
+    const why = siteChanged({ listed, read: scraped, empty, expected: opts.categories?.length ? 0 : 100 });
+    if (!why) return;
+    progress.completed_groups = []; // se vuelve a leer entero cuando esté arreglado
+    throw new StopError('changed', `elfutbol.co ha cambiado su web: ${why}. No se da el día por hecho y no se borra nada.`);
+  };
+  checkSite();
 
   try {
     for (const { slug, groups } of competitions) {
@@ -849,6 +858,7 @@ async function scrapeAll(client, log, opts, progress) {
           ...meta, match_count: result.match_links.length, matches: result.matches,
         });
         mergeTeams(teams, result);
+        if (!result.matches.length && !result.standings.length) empty++;
 
         progress.completed_groups.push(group.path);
         done.add(group.path);
@@ -860,6 +870,7 @@ async function scrapeAll(client, log, opts, progress) {
     writeJson(teamsFile, { updated_at: new Date().toISOString(), source: 'elfutbol.co', total: Object.keys(teams).length, teams });
     log.info(`\nGrupos scrapeados en esta ejecución: ${scraped} (saltados por progreso: ${skipped}). Equipos: ${Object.keys(teams).length}`);
   }
+  checkSite();
   progress.groups_finished = true; // de aquí en adelante solo quedan actas
   saveProgress(progress);
   if (opts.maxMatchDetails > 0) await scrapeMatchEvents(client, log, opts);
@@ -1013,9 +1024,9 @@ async function main() {
   } catch (e) {
     if (!(e instanceof StopError)) throw e;
     if (progress) saveProgress(progress);
-    if (e.kind === 'blocked' || e.kind === 'down') {
+    if (e.kind === 'blocked' || e.kind === 'down' || e.kind === 'changed') {
       log.error(e.message);
-      code = e.kind === 'down' ? 3 : 2;
+      code = e.kind === 'down' ? 3 : e.kind === 'changed' ? 4 : 2;
     } else {
       log.info(`${e.message} Progreso guardado en ${PROGRESS_FILE}. Retoma con: node scrape-elfutbol.mjs --resume`);
     }
